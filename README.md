@@ -1,10 +1,14 @@
 # Stenor
 
+[![As seen on Open Source Alternatives](https://www.opensourcealternatives.to/badge-osa.svg)](https://www.opensourcealternatives.to)
+
 **Write with your voice — in any application.**
 
 Hold a key, say what you want to write, release it — and the text appears exactly where your
 cursor is: in Word, in the browser, in VS Code, in Slack or Teams. Speaking is far faster than
 typing, and Stenor turns what you say into text with the help of Google Gemini.
+
+Website: [www.stenor.app](https://www.stenor.app)
 
 ## What it gives you
 
@@ -109,3 +113,7 @@ Run regression checks with `dotnet run --project tests/Stenor.RegressionTests -c
 They cover pause-heavy recordings, blocked/partial input, and live-session failure handling
 without contacting Gemini, recording audio, or sending real keystrokes. Clipboard checks
 temporarily replace its contents and restore them afterwards.
+
+## License
+
+Stenor is released under the [MIT License](LICENSE).
