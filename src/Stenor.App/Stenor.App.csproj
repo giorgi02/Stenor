@@ -12,7 +12,7 @@
     <ApplicationIcon>Assets\Stenor.ico</ApplicationIcon>
     <AssemblyName>Stenor</AssemblyName>
     <RootNamespace>Stenor</RootNamespace>
-    <Version>1.2.1</Version>
+    <Version>1.2.2</Version>
     <PublishReadyToRun>true</PublishReadyToRun>
     <SelfContained>true</SelfContained>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
@@ -27,9 +27,9 @@
 
   <ItemGroup>
     <PackageReference Include="H.NotifyIcon.Wpf" Version="2.4.1" />
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.11" />
-    <PackageReference Include="NAudio" Version="3.0.1" />
-    <PackageReference Include="Velopack" Version="1.2.0" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="10.0.14" />
+    <PackageReference Include="NAudio.Wasapi" Version="3.3.0" />
+    <PackageReference Include="Velopack" Version="1.2.161" />
   </ItemGroup>
 
   <ItemGroup>

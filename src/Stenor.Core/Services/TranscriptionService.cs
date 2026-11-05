@@ -41,6 +41,8 @@ public sealed class TranscriptionService
         };
         // Temperature 0: transcription is not a creative task, and any sampling freedom shows up
         // as invented text on quiet or ambiguous audio.
+        // Store = false: the dictation never lands in the key's AI Studio request logs, even when
+        // the project has logging enabled (the per-request flag overrides the project setting).
         var config = new GenerateContentConfig
         {
             SystemInstruction = new Content
@@ -48,6 +50,7 @@ public sealed class TranscriptionService
                 Parts = [new Part { Text = BuildPrompt(spokenLanguages) }],
             },
             Temperature = 0f,
+            Store = false,
         };
 
         for (var attempt = 1; ; attempt++)

@@ -5,9 +5,13 @@ namespace Stenor.Services;
 
 /// <summary>
 /// Rewrites the Velopack uninstall entry's EstimatedSize so Apps &amp; Features shows a size.
-/// Velopack (1.2.0) writes it as REG_QWORD, which Windows ignores - the "Size" column stays
-/// blank - and never refreshes it after updates. We recompute the install footprint on every
-/// startup and store it as the REG_DWORD (size in KB) Windows expects.
+/// Velopack before 1.2.158 writes it as REG_QWORD, which Windows ignores - the "Size" column
+/// stays blank. We recompute the install footprint on every startup and store it as the
+/// REG_DWORD (size in KB) Windows expects.
+/// Velopack 1.2.158+ writes a REG_DWORD itself (at install and on every update apply), but an
+/// update is applied by the already-installed Update.exe, so installs that predate a
+/// vpk-1.2.161-packed release still get a REG_QWORD from their next update. Once every
+/// supported install has been updated by a 1.2.158+ Update.exe, this class can be deleted.
 /// </summary>
 public sealed class UninstallSizeUpdater
 {

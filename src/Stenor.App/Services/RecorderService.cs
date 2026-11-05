@@ -14,11 +14,13 @@ namespace Stenor.Services;
 /// own channel matrixer and sample-rate converter (AutoConvertPcm + SrcDefaultQuality), so every
 /// packet that arrives is already raw 16 kHz mono PCM16 and no managed conversion runs.
 ///
-/// Warm-start strategy: a <see cref="WasapiRecorder"/> is single-use (its audio client can only
-/// be initialized once), so one is always built ahead of time - at app launch, after a priming
-/// start/stop cycle that forces device/driver initialization and JITs the audio path, and again
-/// after every recording - and only started when the hotkey fires. Building is a cheap device
-/// activation; the mic-in-use indicator stays off until the recorder actually starts.
+/// Warm-start strategy: each recording gets a fresh <see cref="WasapiRecorder"/>, built ahead of
+/// time - at app launch, after a priming start/stop cycle that forces device/driver
+/// initialization and JITs the audio path, and again after every recording - and only started
+/// when the hotkey fires. Building is a cheap device activation; the mic-in-use indicator stays
+/// off until the recorder actually starts. NAudio 3.3 can restart a stopped recorder, but only
+/// by keeping its audio client initialized - an open capture stream on the endpoint for as long
+/// as Stenor idles - so a used recorder is still retired rather than reused.
 /// </summary>
 public sealed class RecorderService : IRecorderService, IDisposable
 {
@@ -243,10 +245,11 @@ public sealed class RecorderService : IRecorderService, IDisposable
         }
     }
 
-    /// <summary>Requests a stop and waits (bounded) for the capture thread to wind down. A stop
-    /// requested while the recorder is still <see cref="CaptureState.Starting"/> is lost - the
-    /// capture thread overwrites the state once the device starts - so the request is held back
-    /// until capture has actually begun (or failed).</summary>
+    /// <summary>Requests a stop and waits (bounded) for the capture thread to wind down. The
+    /// request is held back until capture has actually begun (or failed): NAudio before 3.3
+    /// overwrote a stop issued in <see cref="CaptureState.Starting"/>, and 3.3 still promotes
+    /// Starting to Capturing with a non-atomic check-then-set, so a stop landing in that window
+    /// would be lost.</summary>
     private void StopAndWait(WasapiRecorder recorder, TimeSpan timeout)
     {
         var deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;

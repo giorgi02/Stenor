@@ -53,7 +53,7 @@ pack a version that is already published (or lower).
 One-time setup:
 
 ```powershell
-dotnet tool install -g vpk --version 1.2.0   # Velopack CLI — the version matches the Velopack package in the csproj
+dotnet tool install -g vpk --version 1.2.161   # Velopack CLI — the version matches the Velopack package in the csproj (already installed: dotnet tool update -g vpk --version 1.2.161)
 ```
 
 1. **Raise the version** — change `<Version>` (SemVer) in `src/Stenor.App/Stenor.App.csproj`.
