@@ -8,6 +8,16 @@ public enum ActivationMode
     Toggle,
 }
 
+/// <summary>Which Gemini Live model drives live typing.</summary>
+public enum LiveModel
+{
+    /// <summary>gemini-3.1-flash-live-preview: the conversational live model (default).</summary>
+    FlashLive,
+
+    /// <summary>gemini-transcribe-live-1: the dedicated streaming transcription model (experimental).</summary>
+    TranscribeLive,
+}
+
 public sealed class AppSettings
 {
     /// <summary>DPAPI-protected (CurrentUser) API key, base64. Never stored or logged in plaintext.</summary>
@@ -36,6 +46,10 @@ public sealed class AppSettings
     /// instead of transcribing the whole recording after the hotkey is released.</summary>
     public bool LiveTyping { get; set; }
 
+    /// <summary>The live-typing backend; only used while <see cref="LiveTyping"/> is on.</summary>
+    [JsonConverter(typeof(JsonStringEnumConverter<LiveModel>))]
+    public LiveModel LiveModel { get; set; } = LiveModel.FlashLive;
+
     /// <summary>Optional Velopack feed override (hand-edit only). Empty means the default
     /// GitHub Releases feed built into the app.</summary>
     public string? UpdateFeedUrl { get; set; }
@@ -50,6 +64,7 @@ public sealed class AppSettings
         LaunchAtStartup = LaunchAtStartup,
         UseUnicodeTypingFallback = UseUnicodeTypingFallback,
         LiveTyping = LiveTyping,
+        LiveModel = LiveModel,
         UpdateFeedUrl = UpdateFeedUrl,
     };
 }

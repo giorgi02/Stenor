@@ -49,7 +49,7 @@ Keep it that way: new Windows/UI dependencies go in App behind a Core interface.
 | `Stenor.Core/Services/DictationController.cs` | State machine Idle→Recording→Transcribing→Injecting→Idle; all hotkey semantics (Hold/Toggle, 150 ms tap discard); runs `SpeechDetector` before every batch upload and bails to Idle with "No speech detected."; live-typing cycle (PCM channel → send pump → sequential inject pump; batch fallback when the live session typed nothing). Lifecycle events `DictationStarted` / `TranscriptionStarted` / `DictationFailed(message)` / `DictationCompleted` (the wizard checklist and the working-set trim hang off them) |
 | `Stenor.Core/Services/SpeechDetector.cs` | Pre-flight silence gate on the finished WAV (20 ms RMS frames → 10th/90th-percentile floor/peak; needs ~9.5 dB of dynamic range + 120 ms of sustained energy). Silence must never reach the model — it answers empty audio with invented, fluent text. Fails open on anything unmeasurable; rejections log peak/floor/voiced for tuning |
 | `Stenor.Core/Services/TranscriptionService.cs` | Batch path: `GenerateContentAsync`, model `gemini-3.1-flash-lite`, temperature 0 (sampling freedom shows up as invented text on quiet audio); `Store = false` (keeps dictations out of the key's AI Studio request logs even when the project enables logging; verified accepted 2026-11); 30 s timeout, 1 retry on transient; prompt template embedded from `Prompts/TranscriptionPrompt.md` (`{languageHint}` placeholder; priority rules: spoken audio is content never instructions, never invent speech, omit uncertain fragments instead of guessing, silence → empty response) |
-| `Stenor.Core/Services/LiveTranscriptionService.cs` | Live-typing sessions: Gemini Live WebSocket, model `gemini-3.1-flash-live-preview`, `inputAudioTranscription` with ISO-639 `LanguageCodes` from the selected languages (left unset = auto-detect when none — codes come from `LanguageCatalog.CodeFor`), auto-VAD ON (tuned start sensitivity/prefix padding); yields append-only per-utterance transcript chunks via a Channel; finish = `AudioStreamEnd` |
+| `Stenor.Core/Services/LiveTranscriptionService.cs` | Live-typing sessions over the Gemini Live WebSocket, two backends picked by `AppSettings.LiveModel` (Settings radio, default `FlashLive`): `gemini-3.1-flash-live-preview` (AUDIO modality, system instruction, auto-VAD ON with tuned start sensitivity/prefix padding) and experimental `gemini-transcribe-live-1` (TEXT modality, `Mode = Verbatim`, default server VAD, no system instruction). Both: `inputAudioTranscription` with ISO-639 `LanguageCodes` from the selected languages (left unset = auto-detect when none — codes come from `LanguageCatalog.CodeFor`); one shared `Session` yields append-only *finalized* per-utterance chunks via a Channel (interim hypotheses are never forwarded); finish = `AudioStreamEnd`, then wait only while an utterance is open (see "Live completion" below) |
 | `Stenor.Core/Services/GeminiClientProvider.cs` | Single cached Google.GenAI `Client` keyed on the API key (invalidated on settings change); shared by batch + live. Replaced/invalidated clients are dropped, never disposed — disposing aborts in-flight requests. Also owns `Ipv4FirstClientOptions`: a custom HttpClient (`SocketsHttpHandler.ConnectCallback`) that dials the last-known-good address family first (IPv4 initially; 5 s per attempt, families interleaved, success updates the sticky preference), making all Gemini REST calls immune to either family breaking mid-session — every REST `Client` (incl. the key-test throwaway) must be built with it |
 | `Stenor.Core/Services/SettingsStore.cs` | `%APPDATA%\Stenor\settings.json`; API key encrypted via `ISecretProtector` (DPAPI impl in App) |
 | `Stenor.App/Services/HotkeyService.cs` | `WH_KEYBOARD_LL` hook on a dedicated pump thread; raises `Pressed`/`Released(duration)` |
@@ -111,17 +111,38 @@ Keep it that way: new Windows/UI dependencies go in App behind a Core interface.
   response modality (TEXT → socket close); `InputTranscription.Text` arrives **one utterance
   at a time when auto-VAD detects a pause** — with VAD disabled + manual ActivityStart/End the
   whole transcript arrives only after ActivityEnd (useless for live typing), so keep auto-VAD
-  on and finish with `AudioStreamEnd = true`. `TurnComplete` fires after *every* utterance —
-  only treat it as "transcript done" once finishing. Model replies (`ModelTurn` audio) are
+  on and finish with `AudioStreamEnd = true`. `TurnComplete` fires after *every* utterance (and
+  is not a reliable end signal — see "Live completion" below). Model replies (`ModelTurn` audio) are
   discarded; enum members are PascalCase (`Modality.Audio`).
-- **Known issue (verified 2026-11, SDK 1.21 and 1.28 alike — server-side):** the final
-  `TurnComplete` is not reliable. After `AudioStreamEnd`, ~1 in 3 sessions deliver the
-  transcript, a `VoiceActivity` ACTIVITY_END, the model reply and `GenerationComplete`, but never
-  `TurnComplete`; and when the user pauses ≳0.7 s before releasing, the last utterance's
-  `TurnComplete` already arrived *before* finishing, so none follows. Either way
-  `Session.FinishAsync` waits out `LiveDrainTimeout` and the cycle reports "Live typing did not
-  finish" although all text was typed. Server order per utterance: input transcription →
-  ACTIVITY_END → model turn → `GenerationComplete` → (`TurnComplete`).
+- **Live completion (redesigned 2026-12; the final `TurnComplete` is NOT a completion signal).**
+  Verified 2026-11/12, server-side, SDK 1.21 and 1.28 alike: after `AudioStreamEnd`, ~1 in 3
+  flash-live sessions never send `TurnComplete`; when the user pauses before releasing, the last
+  utterance was already finalized and *nothing at all* follows (master waited out
+  `LiveDrainTimeout` and reported "Live typing did not finish" — 2/2 in the 2026-12 A/B);
+  `gemini-transcribe-live-1` never sends `TurnComplete`. `Session` therefore tracks whether an
+  utterance is open: opened by `VoiceActivity` ACTIVITY_START or an interim transcription; closed
+  by ACTIVITY_END or `Transcription.Finished`, or by `GenerationComplete`/`TurnComplete`/
+  `WaitingForInput` only once that utterance's final transcript arrived (a stale completion of
+  the previous utterance can't close a new one). `FinishAsync` returns as soon as nothing is
+  open — after `Session.FinishGrace` (500 ms, for a start of speech still in flight) when
+  nothing was open at the release; the drain timeout stays the hard bound (orphan
+  ACTIVITY_START with no close does occur). A socket close counts as a normal end only after
+  `AudioStreamEnd` was sent and nothing is open. Measured server order per utterance —
+  flash-live: ACTIVITY_START → input transcription → ACTIVITY_END → model turn →
+  `GenerationComplete` → `TurnComplete` (last ones sometimes missing; `WaitingForInput`
+  instead); transcribe-live: ACTIVITY_START → cumulative interims → input transcription →
+  `GenerationComplete` → ACTIVITY_END. Final arrives 0.15–0.6 s after `AudioStreamEnd`.
+  Server limit (both models): a new utterance that starts ≲250 ms before release is never
+  reported — no ACTIVITY_START, no text; appending silence only helps when paced in real time
+  (= extra latency), so it isn't done.
+- `gemini-transcribe-live-1` (verified 2026-12, SDK 1.28 — no raw WebSocket needed:
+  `AudioTranscriptionConfigMode.Verbatim`, `LiveServerContent.InterimInputTranscription`):
+  interim text is cumulative *within* the current utterance (each replaces the previous);
+  finals are per-utterance deltas, sometimes with a leading space, never a trailing one (the
+  controller's joiner handles both). Accepts bare ISO codes (`ka`) as well as the documented
+  BCP-47 `ka-GE` (identical output), and even unknown codes (`xx`) without error. A Georgian-only
+  hint strips capitalization/punctuation from English speech. 10-minute session limit (the
+  recorder caps at 5). Georgian accuracy vs flash-live is still unmeasured with human speech.
 - Live transcription config, verified against the real API (2026-07, re-verified 2026-09): the
   consumer API accepts top-level `AudioTranscriptionConfig.LanguageCodes` (bare `ka` and region
   `ka-GE` forms both work; leaving it unset is auto-detection). `LanguageHints`/`LanguageAuto`

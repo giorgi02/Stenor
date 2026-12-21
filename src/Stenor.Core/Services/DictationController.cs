@@ -28,8 +28,9 @@ public sealed class DictationController
     private const int MinimumWavBytes = WavHeaderBytes
         + PcmFormat.BytesPerSecond * MinimumAudioDurationMs / 1000;
 
-    /// <summary>How long after the audio stream ends to wait for the trailing transcript
-    /// chunks (measured ~0.5 s on the live model).</summary>
+    /// <summary>Upper bound, after the audio stream ends, on waiting for the utterance still
+    /// open at release to be finalized (measured 0.15-0.6 s on both live models). A release
+    /// after a pause has no open utterance and finishes after the session's short grace.</summary>
     private static readonly TimeSpan LiveDrainTimeout = TimeSpan.FromSeconds(4);
 
     /// <summary>Outer bound on the whole live shutdown before the session is aborted.</summary>
@@ -48,7 +49,7 @@ public sealed class DictationController
     private readonly IHotkeyService _hotkeyService;
     private readonly IRecorderService _recorderService;
     private readonly TranscriptionService _transcriptionService;
-    private readonly Func<IReadOnlyList<string>, CancellationToken, Task<LiveTranscriptionService.Session>> _connectLive;
+    private readonly Func<LiveModel, IReadOnlyList<string>, CancellationToken, Task<LiveTranscriptionService.Session>> _connectLive;
     private readonly ITextInjector _textInjector;
     private readonly IDictationOverlay _overlay;
     private readonly ITrayNotifier _trayNotifier;
@@ -112,7 +113,7 @@ public sealed class DictationController
         IHotkeyService hotkeys,
         IRecorderService recorder,
         TranscriptionService transcription,
-        Func<IReadOnlyList<string>, CancellationToken, Task<LiveTranscriptionService.Session>> connectLive,
+        Func<LiveModel, IReadOnlyList<string>, CancellationToken, Task<LiveTranscriptionService.Session>> connectLive,
         ITextInjector injection,
         IDictationOverlay overlay,
         ITrayNotifier tray)
@@ -486,11 +487,12 @@ public sealed class DictationController
     {
         try
         {
-            var session = await _connectLive(_settings.Current.SpokenLanguages, cycle.Cts.Token)
+            var model = _settings.Current.LiveModel;
+            var session = await _connectLive(model, _settings.Current.SpokenLanguages, cycle.Cts.Token)
                 .ConfigureAwait(false);
             await using (session.ConfigureAwait(false))
             {
-                _log.Info("Live session connected.");
+                _log.Info($"Live session connected ({LiveTranscriptionService.ModelIdFor(model)}).");
                 cycle.Injector = Task.Run(() => RunLiveInjectionLoopAsync(session, cycle));
                 using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(cycle.Cts.Token);
                 var send = SendLiveAudioAsync(session, cycle, sendCts.Token);

@@ -41,7 +41,8 @@ Then, in any text field: **hold Right Ctrl**, speak, release — the text appear
 
 Settings (double-click the tray icon): API key, spoken languages, hotkey (any key or
 combination), Hold / Toggle mode, start with Windows, and an experimental **Live typing** mode
-that types sentence by sentence while you speak.
+that types sentence by sentence while you speak (on Gemini 3.1 Flash Live by default, or the
+experimental Gemini Transcribe Live 1).
 
 ## Known limitations
 

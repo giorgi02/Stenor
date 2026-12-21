@@ -23,6 +23,7 @@ internal static class Program
             try
             {
                 SpeechChecks();
+                SettingsChecks();
                 await LiveChecks();
                 await ControllerChecks();
                 await InjectionChecks();
@@ -72,6 +73,22 @@ internal static class Program
             "short word crossing a window boundary retained");
     }
 
+    private static void SettingsChecks()
+    {
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<AppSettings>(
+            """{ "LiveTyping": true, "ActivationMode": "Toggle" }""")!;
+        Check(legacy.LiveTyping && legacy.LiveModel == LiveModel.FlashLive, "settings without a live model keep the existing default");
+        var json = System.Text.Json.JsonSerializer.Serialize(new AppSettings { LiveModel = LiveModel.TranscribeLive });
+        Check(json.Contains("\"LiveModel\":\"TranscribeLive\"")
+            && System.Text.Json.JsonSerializer.Deserialize<AppSettings>(json)!.LiveModel == LiveModel.TranscribeLive,
+            "live model choice round-trips as a string");
+        Check(new AppSettings { LiveModel = LiveModel.TranscribeLive }.Clone().LiveModel == LiveModel.TranscribeLive,
+            "live model choice survives Clone");
+        Check(LiveTranscriptionService.ModelIdFor(LiveModel.FlashLive) == "gemini-3.1-flash-live-preview"
+            && LiveTranscriptionService.ModelIdFor(LiveModel.TranscribeLive) == "gemini-transcribe-live-1",
+            "live model ids");
+    }
+
     private static byte[] Wav(int seconds, Func<double, double> amplitude)
     {
         using var stream = new MemoryStream();
@@ -97,161 +114,397 @@ internal static class Program
         return stream.ToArray();
     }
 
-    private static async Task LiveChecks()
+    /// <summary>Fake Live transport scripted with the server event orders measured against
+    /// both real models (2026-12). Writing null simulates the server closing the socket.</summary>
+    private sealed class FakeLive
     {
-        var messages = Channel.CreateUnbounded<LiveServerMessage>();
-        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using (var session = new LiveTranscriptionService.Session(
-            async ct => await messages.Reader.ReadAsync(ct),
-            input => { if (input.AudioStreamEnd == true) ended.TrySetResult(); return Task.CompletedTask; },
-            () => ValueTask.CompletedTask, new Logger()))
-        {
-            messages.Writer.TryWrite(Message(new LiveServerContent
+        public readonly Channel<LiveServerMessage?> Messages = Channel.CreateUnbounded<LiveServerMessage?>();
+        public readonly TaskCompletionSource StreamEnded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Action? OnStreamEnd;
+        public Exception? SendFailure;
+        public readonly LiveTranscriptionService.Session Session;
+
+        public FakeLive() => Session = new LiveTranscriptionService.Session(
+            async ct =>
             {
-                InputTranscription = new Transcription { Text = "synthetic prefix" },
-                TurnComplete = true,
-            }));
-            Check(await session.Transcripts.ReadAsync() == "synthetic prefix", "live utterance delivered before finish");
-            var finish = session.FinishAsync(TimeSpan.FromSeconds(3), CancellationToken.None);
-            await ended.Task;
-            messages.Writer.TryWrite(Message(new LiveServerContent
+                try { return await Messages.Reader.ReadAsync(ct); }
+                catch (ChannelClosedException ex) when (ex.InnerException is { } inner) { throw inner; } // like a real transport
+            },
+            input =>
             {
-                GenerationComplete = true,
-                InputTranscription = new Transcription { Text = "synthetic tail", Finished = true },
-            }));
-            Check(await session.Transcripts.ReadAsync() == "synthetic tail", "live tail retained");
-            Check(!finish.IsCompleted, "generation/utterance completion does not end the session");
-            messages.Writer.TryWrite(Message(new LiveServerContent { TurnComplete = true }));
-            await finish.WaitAsync(TimeSpan.FromSeconds(5));
-            Check(true, "explicit final turn completes normally");
+                if (SendFailure is not null) return Task.FromException(SendFailure);
+                if (input.AudioStreamEnd == true) { OnStreamEnd?.Invoke(); StreamEnded.TrySetResult(); }
+                return Task.CompletedTask;
+            },
+            () => { Disposed.TrySetResult(); return ValueTask.CompletedTask; }, new Logger());
+
+        public void Send(params LiveServerMessage?[] messages)
+        {
+            foreach (var message in messages) Messages.Writer.TryWrite(message);
         }
 
-        await using (var session = new LiveTranscriptionService.Session(
-            async ct => { await Task.Delay(Timeout.Infinite, ct); return null; },
-            _ => Task.CompletedTask, () => ValueTask.CompletedTask, new Logger()))
-        {
-            await Throws<LiveTranscriptionService.LiveTranscriptionException>(
-                () => session.FinishAsync(TimeSpan.FromMilliseconds(30), CancellationToken.None),
-                "live drain timeout is a failure");
-        }
+        public Task Finish(int timeoutMs = 3000, CancellationToken ct = default) =>
+            Session.FinishAsync(TimeSpan.FromMilliseconds(timeoutMs), ct);
 
-        await using (var session = new LiveTranscriptionService.Session(
-            _ => Task.FromException<LiveServerMessage?>(new IOException("synthetic receive failure")),
-            _ => Task.CompletedTask, () => ValueTask.CompletedTask, new Logger()))
+        /// <summary>Reads every finalized chunk until the transcript stream completes.</summary>
+        public async Task<List<string>> Drain()
         {
-            await Throws<IOException>(async () =>
-            {
-                await foreach (var _ in session.Transcripts.ReadAllAsync()) { }
-            }, "receive error reaches transcript consumer");
-            await Throws<IOException>(() => session.FinishAsync(TimeSpan.FromSeconds(1), CancellationToken.None),
-                "receive error also reaches finish");
-        }
-
-        await using (var session = new LiveTranscriptionService.Session(
-            _ => Task.FromResult<LiveServerMessage?>(null), _ => Task.CompletedTask,
-            () => ValueTask.CompletedTask, new Logger()))
-        {
-            await Throws<LiveTranscriptionService.LiveTranscriptionException>(
-                () => session.FinishAsync(TimeSpan.FromSeconds(1), CancellationToken.None),
-                "premature socket close is a failure");
-        }
-
-        await using (var session = new LiveTranscriptionService.Session(
-            async ct => { await Task.Delay(Timeout.Infinite, ct); return null; },
-            _ => Task.FromException(new IOException("synthetic send failure")),
-            () => ValueTask.CompletedTask, new Logger()))
-        {
-            await Throws<IOException>(() => session.FinishAsync(TimeSpan.FromSeconds(1), CancellationToken.None),
-                "AudioStreamEnd send failure is preserved");
-        }
-
-        await using (var session = new LiveTranscriptionService.Session(
-            async ct => { await Task.Delay(Timeout.Infinite, ct); return null; },
-            _ => Task.CompletedTask, () => ValueTask.CompletedTask, new Logger()))
-        {
-            using var cts = new CancellationTokenSource();
-            var finish = session.FinishAsync(TimeSpan.FromSeconds(3), cts.Token);
-            cts.Cancel();
-            await Throws<OperationCanceledException>(() => finish, "user cancellation remains cancellation");
+            var chunks = new List<string>();
+            await foreach (var chunk in Session.Transcripts.ReadAllAsync().WithCancellation(
+                new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token)) chunks.Add(chunk);
+            return chunks;
         }
     }
 
     private static LiveServerMessage Message(LiveServerContent content) => new() { ServerContent = content };
+    private static LiveServerMessage Activity(VoiceActivityType type) => new() { VoiceActivity = new VoiceActivity { VoiceActivityType = type } };
+    private static LiveServerMessage Start() => Activity(VoiceActivityType.ActivityStart);
+    private static LiveServerMessage End() => Activity(VoiceActivityType.ActivityEnd);
+    private static LiveServerMessage Final(string text) => Message(new LiveServerContent { InputTranscription = new Transcription { Text = text } });
+    private static LiveServerMessage Interim(string text) => Message(new LiveServerContent { InterimInputTranscription = new Transcription { Text = text } });
+    private static LiveServerMessage GenerationComplete() => Message(new LiveServerContent { GenerationComplete = true });
+    private static LiveServerMessage TurnComplete() => Message(new LiveServerContent { TurnComplete = true });
+    private static LiveServerMessage WaitingForInput() => Message(new LiveServerContent { WaitingForInput = true });
+
+    /// <summary>One flash-live utterance as the server sends it (TurnComplete optional).</summary>
+    private static LiveServerMessage[] FlashUtterance(string text, bool turnComplete = true) =>
+        turnComplete ? [Start(), Final(text), End(), GenerationComplete(), TurnComplete()]
+            : [Start(), Final(text), End(), GenerationComplete()];
+
+    private static async Task<long> Timed(Func<Task> action)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await action().WaitAsync(TimeSpan.FromSeconds(10));
+        return watch.ElapsedMilliseconds;
+    }
+
+    private static async Task LiveChecks()
+    {
+        var grace = (int)LiveTranscriptionService.Session.FinishGrace.TotalMilliseconds;
+
+        // --- preserved: delivery before finish, tail after finish, explicit TurnComplete
+        var live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Send(Start(), Final("synthetic prefix"), End(), TurnComplete());
+            Check(await live.Session.Transcripts.ReadAsync() == "synthetic prefix", "live utterance delivered before finish");
+            live.Send(Start());
+            var finish = live.Finish();
+            await live.StreamEnded.Task;
+            live.Send(Message(new LiveServerContent
+            {
+                GenerationComplete = true,
+                InputTranscription = new Transcription { Text = "synthetic tail", Finished = true },
+            }));
+            Check(await live.Session.Transcripts.ReadAsync() == "synthetic tail", "live tail retained");
+            live.Send(TurnComplete());
+            await finish.WaitAsync(TimeSpan.FromSeconds(5));
+            Check(true, "explicit final turn completes normally");
+        }
+
+        // --- flash-live: release right after speech, final TurnComplete missing (known server issue)
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Send(Start());
+            live.OnStreamEnd = () => live.Send(Final("synthetic one"), End(), GenerationComplete());
+            var elapsed = await Timed(() => live.Finish());
+            Check(elapsed < grace, "missing final TurnComplete does not wait out the drain timeout (or the grace)");
+            Check(string.Join("|", await live.Drain()) == "synthetic one", "missing final TurnComplete keeps the last utterance");
+        }
+
+        // --- release after a pause: the last utterance was finalized before the release
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Send(FlashUtterance("synthetic one"));
+            await live.Session.Transcripts.ReadAsync();
+            var elapsed = await Timed(() => live.Finish());
+            Check(elapsed >= grace - 50 && elapsed < grace + 1000, "release after a pause finishes after the grace, not the timeout");
+            Check((await live.Drain()).Count == 0, "release after a pause adds nothing");
+        }
+
+        // --- flash-live: utterance closed by ACTIVITY_END + WaitingForInput only
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.OnStreamEnd = () => live.Send(Start(), Final("synthetic word"), End(), WaitingForInput());
+            await live.Finish();
+            Check(string.Join("|", await live.Drain()) == "synthetic word", "speech starting at release is finalized without GenerationComplete");
+        }
+
+        // --- late start of speech: ACTIVITY_START arrives inside the grace, final after it
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.OnStreamEnd = () => _ = Task.Run(async () =>
+            {
+                await Task.Delay(grace / 5);
+                live.Send(Start());
+                await Task.Delay(grace + 200); // final lands after the grace has elapsed
+                live.Send(Final("synthetic late"), End());
+            });
+            await live.Finish();
+            Check(string.Join("|", await live.Drain()) == "synthetic late", "late start of speech within the grace is waited for");
+        }
+
+        // --- transcribe-live: interim hypotheses are never forwarded; finals exactly once
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Send(Start(), Interim("synthetic"), Interim("synthetic"), Interim("synthetic one"),
+                Final("synthetic one."), GenerationComplete(), End(),
+                Start(), Interim(" synthetic"), Interim(" synthetic two"));
+            live.OnStreamEnd = () => live.Send(Interim(" synthetic two."), Final(" synthetic two."), GenerationComplete(), End());
+            await live.Finish();
+            Check(string.Join("|", await live.Drain()) == "synthetic one.| synthetic two.",
+                "transcribe-live: interims skipped, finals once, server spacing preserved");
+        }
+
+        // --- multiple utterances with duplicated completion events
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Send(Start(), Final("synthetic one"), End(), End(), GenerationComplete(), GenerationComplete(),
+                TurnComplete(), TurnComplete(), Start(), Final("synthetic two"), End());
+            // A stale model completion for the previous utterance must not close a new one.
+            live.Send(Start(), GenerationComplete(), TurnComplete());
+            var finish = live.Finish();
+            await live.StreamEnded.Task;
+            await Task.Delay(grace + 300);
+            Check(!finish.IsCompleted, "generation/utterance completion does not end the session");
+            live.Send(Final("synthetic three"), End(), End(), GenerationComplete());
+            await finish.WaitAsync(TimeSpan.FromSeconds(5));
+            Check(string.Join("|", await live.Drain()) == "synthetic one|synthetic two|synthetic three",
+                "multiple utterances and duplicated events: every final exactly once, in order");
+        }
+
+        // --- silence: no speech activity at all
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            await live.Finish();
+            Check((await live.Drain()).Count == 0, "silence finishes cleanly with no text");
+        }
+
+        // --- timeouts: an utterance that never closes is a bounded failure
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Send(Start(), Final("synthetic partial"));
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            await Throws<LiveTranscriptionService.LiveTranscriptionException>(() => live.Finish(1200),
+                "live drain timeout is a failure");
+            Check(watch.ElapsedMilliseconds is >= 1100 and < 2500, "drain timeout is bounded");
+        }
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Send(Start(), Interim("synthetic interim"));
+            await Throws<LiveTranscriptionService.LiveTranscriptionException>(() => live.Finish(800),
+                "interim without a final times out");
+            Check((await live.Drain()).Count == 0, "interim-only text is never forwarded");
+        }
+
+        // --- disconnects
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Messages.Writer.TryComplete(new IOException("synthetic receive failure"));
+            await Throws<IOException>(async () =>
+            {
+                await foreach (var _ in live.Session.Transcripts.ReadAllAsync()) { }
+            }, "receive error reaches transcript consumer");
+            await Throws<IOException>(() => live.Finish(1000), "receive error also reaches finish");
+        }
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Send((LiveServerMessage?)null);
+            await Throws<LiveTranscriptionService.LiveTranscriptionException>(() => live.Drain(),
+                "premature socket close reaches transcript consumer");
+            await Throws<LiveTranscriptionService.LiveTranscriptionException>(() => live.Finish(1000),
+                "premature socket close is a failure");
+        }
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Send(Start());
+            live.OnStreamEnd = () => live.Send((LiveServerMessage?)null);
+            await Throws<LiveTranscriptionService.LiveTranscriptionException>(() => live.Finish(),
+                "socket close with an utterance open is a failure");
+        }
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.OnStreamEnd = () => live.Send(Start(), Final("synthetic last"), End(), null);
+            await live.Finish();
+            Check(string.Join("|", await live.Drain()) == "synthetic last", "socket close after the final utterance is a normal end");
+        }
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Send(Start(), new LiveServerMessage { GoAway = new LiveServerGoAway() });
+            await Throws<LiveTranscriptionService.LiveTranscriptionException>(() => live.Finish(1000),
+                "GoAway is a failure");
+        }
+        live = new FakeLive { SendFailure = new IOException("synthetic send failure") };
+        await using (live.Session)
+        {
+            await Throws<IOException>(() => live.Finish(1000), "AudioStreamEnd send failure is preserved");
+        }
+
+        // --- cancellation
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            using var cts = new CancellationTokenSource();
+            var finish = live.Finish(3000, cts.Token);
+            cts.Cancel();
+            await Throws<OperationCanceledException>(() => finish, "user cancellation remains cancellation");
+        }
+        live = new FakeLive();
+        await using (live.Session)
+        {
+            live.Send(Start());
+            using var cts = new CancellationTokenSource();
+            var finish = live.Finish(3000, cts.Token);
+            await Task.Delay(grace + 200);
+            cts.Cancel();
+            await Throws<OperationCanceledException>(() => finish, "cancellation while waiting for the final utterance");
+        }
+    }
+
+    private enum Script
+    {
+        Success,
+        MissingTurnComplete,
+        ReleaseAfterPause,
+        ReceiveFailure,
+        Timeout,
+        BlockedInput,
+        Cancel,
+        BatchFallback,
+        InterimOnlyFallback,
+        Disconnect,
+    }
 
     private static async Task ControllerChecks()
     {
-        foreach (var scenario in new[] { "success", "receive failure", "timeout", "blocked input", "cancel", "batch fallback" })
+        foreach (var scenario in Enum.GetValues<Script>())
         {
-            var messages = Channel.CreateUnbounded<LiveServerMessage>();
-            var disposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var session = new LiveTranscriptionService.Session(
-                async ct => await messages.Reader.ReadAsync(ct),
-                input =>
-                {
-                    if (input.AudioStreamEnd == true && scenario == "success")
-                        messages.Writer.TryWrite(Message(new LiveServerContent { TurnComplete = true }));
-                    return Task.CompletedTask;
-                },
-                () => { disposed.TrySetResult(); return ValueTask.CompletedTask; }, new Logger());
+            var live = new FakeLive();
             var log = new Logger();
             var settings = new SettingsStore(log, new FakeSecrets());
             // In-memory settings only: never Load/Save the user's API key or preferences.
             settings.Current.ApiKeyEncrypted = "synthetic";
             settings.Current.ActivationMode = ActivationMode.Toggle;
             settings.Current.LiveTyping = true;
+            settings.Current.LiveModel = scenario == Script.InterimOnlyFallback ? LiveModel.TranscribeLive : LiveModel.FlashLive;
             using var clients = new GeminiClientProvider(settings);
             var hotkeys = new FakeHotkeys();
             var recorder = new FakeRecorder();
             var overlay = new FakeOverlay();
-            var injector = new FakeInjector(scenario == "blocked input");
+            var injector = new FakeInjector(scenario == Script.BlockedInput);
+            LiveModel? connectedModel = null;
             var controller = new DictationController(log, settings, hotkeys, recorder,
-                new TranscriptionService(log, clients), (_, _) => Task.FromResult(session), injector, overlay, overlay);
+                new TranscriptionService(log, clients),
+                (model, _, _) => { connectedModel = model; return Task.FromResult(live.Session); },
+                injector, overlay, overlay);
             var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             controller.DictationCompleted += () => completed.TrySetResult();
             controller.Initialize();
             hotkeys.Press();
-            if (scenario != "batch fallback")
-            {
-                messages.Writer.TryWrite(Message(new LiveServerContent
-                {
-                    InputTranscription = new Transcription { Text = "synthetic controller text" },
-                }));
-                await injector.Attempted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            }
+
+            var expectedText = "synthetic controller text";
             switch (scenario)
             {
-                case "success":
-                case "timeout":
-                    hotkeys.Press();
+                case Script.BatchFallback:
+                case Script.InterimOnlyFallback:
+                    expectedText = "";
                     break;
-                case "receive failure":
-                    messages.Writer.TryComplete(new IOException("synthetic receive failure"));
+                case Script.ReleaseAfterPause:
+                    live.Send(FlashUtterance("synthetic controller text"));
                     break;
-                case "cancel":
+                case Script.Success:
+                    live.Send(Final("synthetic controller text"));
+                    live.OnStreamEnd = () => live.Send(TurnComplete());
+                    break;
+                case Script.MissingTurnComplete:
+                    live.Send(Start(), Final("synthetic controller text"), End(), GenerationComplete(), Start());
+                    live.OnStreamEnd = () => live.Send(Final("synthetic tail"), End(), GenerationComplete());
+                    expectedText = "synthetic controller text| synthetic tail";
+                    break;
+                case Script.Timeout:
+                    live.Send(Start(), Final("synthetic controller text")); // utterance never closes
+                    break;
+                default:
+                    live.Send(Final("synthetic controller text"));
+                    break;
+            }
+            if (expectedText.Length > 0)
+            {
+                await injector.Attempted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            switch (scenario)
+            {
+                case Script.ReceiveFailure:
+                    live.Messages.Writer.TryComplete(new IOException("synthetic receive failure"));
+                    break;
+                case Script.Disconnect:
+                    live.Send((LiveServerMessage?)null);
+                    break;
+                case Script.Cancel:
                     overlay.Cancel();
                     break;
-                case "batch fallback":
-                    messages.Writer.TryComplete(new IOException("synthetic receive failure"));
-                    await disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                case Script.BlockedInput:
+                    break; // the controller aborts the dictation itself; a press here would start a new one
+                case Script.BatchFallback:
+                    live.Messages.Writer.TryComplete(new IOException("synthetic receive failure"));
+                    await live.Disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
                     Check(recorder.Recording, "live failure before text keeps recording for fallback");
                     // Force the real batch path to fail at key lookup, before any network call.
                     settings.Current.ApiKeyEncrypted = null;
                     hotkeys.Press();
                     break;
+                case Script.InterimOnlyFallback:
+                    live.Send(Start(), Interim("synthetic"), Interim("synthetic interim"));
+                    live.OnStreamEnd = () =>
+                    {
+                        settings.Current.ApiKeyEncrypted = null; // batch fallback fails before any network call
+                        live.Send(End());
+                    };
+                    await Task.Delay(100);
+                    hotkeys.Press();
+                    break;
+                default:
+                    hotkeys.Press();
+                    break;
             }
             await completed.Task.WaitAsync(TimeSpan.FromSeconds(8));
-            Check(!recorder.Recording, $"controller {scenario}: recorder stopped");
-            Check(overlay.Done == (scenario == "success" ? 1 : 0), $"controller {scenario}: correct success status");
+            var name = $"controller {scenario}";
+            Check(!recorder.Recording, $"{name}: recorder stopped");
+            Check(connectedModel == settings.Current.LiveModel, $"{name}: selected live model connected");
+            Check(overlay.Done == (scenario is Script.Success or Script.MissingTurnComplete or Script.ReleaseAfterPause ? 1 : 0),
+                $"{name}: correct success status");
             var expectedError = scenario switch
             {
-                "blocked input" => "synthetic blocked input",
-                "receive failure" or "timeout" => "Live typing did not finish",
-                "batch fallback" => "No API key configured",
+                Script.BlockedInput => "synthetic blocked input",
+                Script.ReceiveFailure or Script.Timeout or Script.Disconnect => "Live typing did not finish",
+                Script.BatchFallback or Script.InterimOnlyFallback => "No API key configured",
                 _ => null,
             };
             Check(expectedError is null ? overlay.Error is null : overlay.Error?.StartsWith(expectedError) == true,
-                $"controller {scenario}: correct error or cancellation outcome");
-            await session.DisposeAsync();
+                $"{name}: correct error or cancellation outcome");
+            Check(string.Join("|", injector.Texts) == expectedText, $"{name}: text injected exactly once, never interim");
+            if (scenario is Script.MissingTurnComplete or Script.ReleaseAfterPause)
+            {
+                Check(watch.ElapsedMilliseconds < 2500, $"{name}: no wait for the drain timeout");
+            }
+            await live.Session.DisposeAsync();
         }
     }
 
@@ -287,8 +540,10 @@ internal static class Program
     private sealed class FakeInjector(bool fail) : ITextInjector
     {
         public readonly TaskCompletionSource Attempted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly List<string> Texts = [];
         public Task InjectAsync(string text, bool useUnicodeTyping)
         {
+            lock (Texts) Texts.Add(text);
             Attempted.TrySetResult();
             return fail ? Task.FromException(new TextInjectionException("synthetic blocked input", false))
                 : Task.CompletedTask;

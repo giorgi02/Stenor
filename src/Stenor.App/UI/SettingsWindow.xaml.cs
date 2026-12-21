@@ -44,6 +44,8 @@ public partial class SettingsWindow : Window
         ToggleRadio.IsChecked = current.ActivationMode == ActivationMode.Toggle;
         StartupCheck.IsChecked = current.LaunchAtStartup;
         LiveTypingCheck.IsChecked = current.LiveTyping;
+        FlashLiveRadio.IsChecked = current.LiveModel != LiveModel.TranscribeLive;
+        TranscribeLiveRadio.IsChecked = current.LiveModel == LiveModel.TranscribeLive;
 
         Closed += OnClosedCleanup;
     }
@@ -181,6 +183,7 @@ public partial class SettingsWindow : Window
             updated.ActivationMode = ToggleRadio.IsChecked == true ? ActivationMode.Toggle : ActivationMode.Hold;
             updated.LaunchAtStartup = StartupCheck.IsChecked == true;
             updated.LiveTyping = LiveTypingCheck.IsChecked == true;
+            updated.LiveModel = TranscribeLiveRadio.IsChecked == true ? LiveModel.TranscribeLive : LiveModel.FlashLive;
             _settingsStore.Save(updated);
             Close();
         }

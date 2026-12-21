@@ -64,6 +64,12 @@
                   Content="Live typing (experimental) — type while you speak" />
         <TextBlock Text="Streams audio to Gemini Live and types each sentence as you pause. Output is rawer than the default mode and is always typed character by character (the clipboard is not used)."
                    Foreground="{StaticResource MutedBrush}" FontSize="11" Margin="24,4,0,0" TextWrapping="Wrap" />
+        <StackPanel Margin="24,2,0,0" IsEnabled="{Binding IsChecked, ElementName=LiveTypingCheck}">
+            <RadioButton x:Name="FlashLiveRadio" Style="{StaticResource DarkRadio}" GroupName="LiveModel"
+                         Content="Gemini 3.1 Flash Live (default)" />
+            <RadioButton x:Name="TranscribeLiveRadio" Style="{StaticResource DarkRadio}" GroupName="LiveModel"
+                         Content="Gemini Transcribe Live 1 (experimental)" />
+        </StackPanel>
 
         <TextBlock x:Name="ValidationText" Foreground="{StaticResource DangerBrush}" FontSize="12"
                    Margin="0,14,0,0" Visibility="Collapsed" TextWrapping="Wrap" />
